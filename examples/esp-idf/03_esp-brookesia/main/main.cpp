@@ -52,6 +52,9 @@ public:
         clock_timer_ = clock_timer;
         touch_ = bsp_display_get_input_dev();
         if (!touch_) return false;
+        if (bsp_display_standby_init(boot_button_gpio, [](void *ctx) {
+                static_cast<ScreenControls *>(ctx)->wake();
+            }, this) != ESP_OK) return false;
         lv_display_trigger_activity(display_);
         return lv_timer_create([](lv_timer_t *timer) {
             static_cast<ScreenControls *>(lv_timer_get_user_data(timer))->poll();
@@ -59,27 +62,35 @@ public:
     }
 
 private:
-    void set_screen_enabled(bool enabled)
+    void sleep()
     {
-        const esp_err_t err = bsp_display_set_enabled(enabled);
-        lv_display_trigger_activity(display_);
-        if (err != ESP_OK) {
-            ESP_LOGW("ScreenControls", "Set screen output: %s", esp_err_to_name(err));
-            return;
-        }
-        screen_enabled_ = enabled;
+        screen_enabled_ = false;
         lv_indev_reset(touch_, nullptr);
-        if (enabled) lv_indev_wait_release(touch_);
-        lv_indev_enable(touch_, enabled);
-        esp_brookesia::apps::gridweaver_set_screen_enabled(enabled);
+        lv_indev_enable(touch_, false);
+        esp_brookesia::apps::gridweaver_set_screen_enabled(false);
+        if (clock_timer_) lv_timer_pause(clock_timer_);
+        bsp_display_request_standby();
+    }
+
+    void wake()
+    {
+        screen_enabled_ = true;
+        raw_pressed_ = pressed_ = gpio_get_level(boot_button_gpio) == 0;
+        raw_changed_at_ = lv_tick_get();
+        ignore_wake_key_ = true;
+        waiting_for_second_ = second_press_ = held_ = false;
+        lv_indev_reset(touch_, nullptr);
+        lv_indev_wait_release(touch_);
+        lv_indev_enable(touch_, true);
+        lv_display_trigger_activity(display_);
+        esp_brookesia::apps::gridweaver_set_screen_enabled(true);
         if (clock_timer_) {
-            if (enabled) {
-                lv_timer_resume(clock_timer_);
-                lv_timer_ready(clock_timer_);
-            } else {
-                lv_timer_pause(clock_timer_);
-            }
+            lv_timer_resume(clock_timer_);
+            lv_timer_ready(clock_timer_);
         }
+        lv_obj_invalidate(lv_display_get_screen_active(display_));
+        lv_refr_now(display_);
+        ESP_ERROR_CHECK_WITHOUT_ABORT(bsp_display_brightness_set(brightness_));
     }
 
     void adjust_brightness()
@@ -97,18 +108,25 @@ private:
 
     void poll()
     {
+        if (!screen_enabled_) return;
         const uint32_t now = lv_tick_get();
         const bool raw_pressed = gpio_get_level(boot_button_gpio) == 0;
         if (raw_pressed != raw_pressed_) {
             raw_pressed_ = raw_pressed;
             raw_changed_at_ = now;
         }
+        if (ignore_wake_key_) {
+            if (!raw_pressed && now - raw_changed_at_ >= debounce_ms) {
+                ignore_wake_key_ = pressed_ = false;
+            }
+            return;
+        }
         if (raw_pressed_ != pressed_ && now - raw_changed_at_ >= debounce_ms) {
             pressed_ = raw_pressed_;
             lv_display_trigger_activity(display_);
             if (pressed_) {
                 second_press_ = waiting_for_second_ && raw_changed_at_ - released_at_ <= double_click_ms;
-                if (waiting_for_second_ && !second_press_) set_screen_enabled(!screen_enabled_);
+                if (waiting_for_second_ && !second_press_) { sleep(); return; }
                 waiting_for_second_ = false;
                 pressed_at_ = now;
                 held_ = false;
@@ -126,7 +144,8 @@ private:
         }
         if (waiting_for_second_ && !raw_pressed_ && now - released_at_ > double_click_ms) {
             waiting_for_second_ = false;
-            set_screen_enabled(!screen_enabled_);
+            sleep();
+            return;
         }
         if (screen_enabled_ && !raw_pressed_ && !pressed_ && !waiting_for_second_ &&
             lv_indev_get_state(touch_) != LV_INDEV_STATE_PRESSED) {
@@ -134,7 +153,7 @@ private:
             if (inactive_ms >= other_page_idle_ms && esp_brookesia::apps::gridweaver_return_to_price()) {
                 lv_display_trigger_activity(display_);
             } else if (inactive_ms >= home_screen_idle_ms && esp_brookesia::apps::gridweaver_is_price_page()) {
-                set_screen_enabled(false);
+                sleep();
             }
         }
     }
@@ -148,6 +167,7 @@ private:
     uint32_t brightness_changed_at_ = 0;
     int brightness_ = initial_brightness;
     bool screen_enabled_ = true;
+    bool ignore_wake_key_ = false;
     bool raw_pressed_ = false;
     bool pressed_ = false;
     bool held_ = false;
@@ -159,6 +179,7 @@ private:
 extern "C" void app_main(void)
 {
     ESP_UTILS_LOGI("Display ESP-Brookesia phone demo");
+    ESP_UTILS_CHECK_ERROR_EXIT(bsp_audio_disable_amplifier(), "Disable speaker amplifier failed");
     auto display = bsp_display_start();
     ESP_UTILS_CHECK_NULL_EXIT(display, "Start display failed");
 
